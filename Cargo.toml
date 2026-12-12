@@ -1,0 +1,28 @@
+[package]
+name = "webrtc-file-browser"
+version = "0.1.0"
+edition = "2024"
+description = "Browsers upload files to a Rust peer and browse its shared folder, over encrypted WebRTC data channels (str0m)"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# App-level encryption and file hashes. Both are already compiled for str0m's
+# rust-crypto backend, so they add no crates to the build.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+axum = "0.8.9"
+reqwest = { version = "0.13.5", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+socket2 = "0.6.7"
+# Pure-Rust crypto backend (dimpl DTLS + RustCrypto) instead of the default aws-lc-rs.
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "io-std", "io-util", "sync"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+# Optimize dependencies even in dev builds: unoptimized AES-GCM and SCTP make
+# debug-build bandwidth numbers meaningless. Our own code stays debuggable.
+[profile.dev.package."*"]
+opt-level = 3

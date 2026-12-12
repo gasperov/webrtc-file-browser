@@ -1,0 +1,6 @@
+# Build output.
+/target/
+
+# Test runs, received and shared files, headless browser profiles. Large, and
+# the Firefox profiles hold a proprietary plugin (Widevine): never commit.
+/tmp/

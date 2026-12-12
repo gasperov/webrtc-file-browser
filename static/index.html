@@ -1,0 +1,871 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>webrtc file browser</title>
+<style>
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 760px; margin: 2rem auto; padding: 0 1rem; color: #1d1d1f; }
+  h1 { font-size: 1.3rem; margin: 0 0 1rem; }
+  section { border: 1px solid #d8d8dc; border-radius: 8px; padding: .75rem 1rem; margin-bottom: .75rem; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; }
+  .label { color: #6e6e73; min-width: 5.5rem; }
+  button, select, input { font: inherit; padding: .3rem .6rem; }
+  input[type=text] { flex: 1; min-width: 12rem; }
+  #state { font-weight: 600; }
+  table { border-collapse: collapse; width: 100%; margin-top: .4rem; }
+  td { padding: .15rem .4rem; border-top: 1px solid #ececf0; }
+  td.size { text-align: right; white-space: nowrap; color: #6e6e73; }
+  td.status { color: #6e6e73; }
+  button.link { background: none; border: none; padding: 0; color: #0b57d0; cursor: pointer; text-align: left; }
+  button.link:hover { text-decoration: underline; }
+  button.link:disabled { color: #9e9ea3; cursor: default; text-decoration: none; }
+  #log { font: 13px/1.4 ui-monospace, Consolas, monospace; height: 18rem; overflow-y: auto; white-space: pre-wrap;
+         background: #f6f6f8; border-radius: 6px; padding: .5rem; margin-top: .5rem; }
+  #log a { color: inherit; font-weight: 600; }
+  .sys { color: #6e6e73; } .me { color: #0b57d0; } .peer { color: #137333; } .bw { color: #7a2ea8; }
+  .file { color: #a15c00; } .err { color: #c5221f; }
+</style>
+</head>
+<body>
+<h1>WebRTC data channel to a Rust peer</h1>
+
+<section class="row">
+  <button id="connect">Connect</button>
+  <button id="disconnect" disabled>Disconnect</button>
+  <span class="label">state</span><span id="state">idle</span>
+</section>
+
+<section>
+  <div class="row"><span class="label">RTT</span><span id="rtt">-</span></div>
+  <div class="row"><span class="label">peer pings</span><span id="peerpings">-</span></div>
+</section>
+
+<section class="row">
+  <input id="text" type="text" placeholder="message to the peer" disabled>
+  <button id="send" disabled>Send</button>
+</section>
+
+<section class="row">
+  <span class="label">bandwidth</span>
+  <select id="size">
+    <option value="10">10 MiB</option>
+    <option value="100" selected>100 MiB</option>
+    <option value="1000">1000 MiB</option>
+  </select>
+  <select id="chunk">
+    <option value="16384" selected>16 KiB messages</option>
+    <option value="65536">64 KiB messages</option>
+  </select>
+  <button id="up" disabled>Upload</button>
+  <button id="down" disabled>Download</button>
+  <span id="progress"></span>
+</section>
+
+<section>
+  <div class="row">
+    <span class="label">to peer</span>
+    <input id="files" type="file" multiple disabled>
+    <button id="sendfiles" disabled>Send</button>
+  </div>
+  <div class="row"><span class="label"></span><span id="upfile">-</span></div>
+</section>
+
+<section>
+  <div class="row">
+    <span class="label">peer files</span>
+    <button id="refresh" disabled>Refresh</button>
+    <span id="listinfo"></span>
+  </div>
+  <table><tbody id="shared"></tbody></table>
+</section>
+
+<div id="log"></div>
+
+<script>
+'use strict';
+const MiB = 1 << 20;
+// Browser-side flow control for sends on `bulk` and `file`: pause above HIGH,
+// resume below LOW. bufferedAmount counts only data not yet handed to the
+// network, so this does not cap data in flight. Measured: Edge uploads the
+// same at 512 KiB..4 MiB, Firefox is faster with less ping delay at the low end.
+const HIGH = 1 * MiB, LOW = 256 * 1024;
+// File transfers, as in src/proto.rs: message kinds on `file`, and the window.
+const FILE_START = 0x53, FILE_DATA = 0x44, FILE_ABORT = 0x58;   // 'S', 'D', 'X'
+const FILE_CHUNK = 64 * 1024, FILE_WINDOW = 4 * MiB, FILE_ACK_EVERY = 1 * MiB;
+// With neither a save dialog nor a service worker, a download is held in
+// memory until saved, so it has a limit.
+const MEMORY_LIMIT = 1024 * MiB;
+// Channel numbers and senders, as in the nonce (src/crypto.rs).
+const CTL = 0, BULK = 1, FILE = 2, CHANNEL_NAMES = ['ctl', 'bulk', 'file'];
+const FROM_BROWSER = 0, FROM_PEER = 1;
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const hasSaveDialog = 'showSaveFilePicker' in window;   // Chrome, Edge; not Brave, Firefox
+let canStream = false;  // sw.js is active, see the end of the script
+const params = new URLSearchParams(location.search);
+
+let c = null;          // the connection, see connect()
+let pingTimer = null, pingSeq = 0, peerPings = 0;
+let rtt = { min: Infinity, sum: 0, n: 0 };
+let upStart = 0;       // performance.now() when an upload test started
+let down = null;       // running download test: { bytes, got, first, last }
+let busy = false;      // a bandwidth test is running
+const outbox = [];     // files waiting to go to the peer
+let outboxBusy = false;
+let sending = null;    // the file going to the peer, see uploadFile()
+let shared = null;     // the peer's latest file listing: [{ name, size }]
+const downloads = [];  // clicked files waiting their turn: { name, size, sink }
+let fetching = null;   // the download asked for, see runDownloads()
+
+function log(cls, ...parts) {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.append(`${new Date().toLocaleTimeString()}  `, ...parts);
+  $('log').append(line);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+
+// Times run from the first message to the last, so a transfer of one message
+// takes ~0 ms: under 1 ms gets no rate.
+function rate(bytes, ms) {
+  if (!(ms >= 1)) return `${size(bytes)} in under 1 ms`;
+  const s = ms / 1000, mib = bytes / MiB;
+  return `${size(bytes)} in ${ms.toFixed(0)} ms = ${(mib / s).toFixed(1)} MiB/s (${(bytes * 8 / 1e6 / s).toFixed(0)} Mbit/s)`;
+}
+
+function size(bytes) {
+  if (bytes >= MiB) return `${(bytes / MiB).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function setOpen(open) {
+  $('text').disabled = $('send').disabled = !open;
+  $('files').disabled = $('sendfiles').disabled = $('refresh').disabled = !open;
+  $('up').disabled = $('down').disabled = !open || busy;
+}
+
+function setBusy(b) {
+  busy = b;
+  setOpen(c?.ctl.readyState === 'open');
+  if (!b) $('progress').textContent = '';
+}
+
+const lastShown = {};
+function progress(id, done, total, prefix = '') {
+  const now = performance.now();
+  if (now - (lastShown[id] || 0) < 100 && done < total) return;
+  lastShown[id] = now;
+  $(id).textContent = `${prefix}${(total ? 100 * done / total : 100).toFixed(0)} %`;
+}
+
+// ---- encryption -------------------------------------------------------------
+// Every message on every channel is AES-256-GCM under this connection's key,
+// which goes to the peer with the offer. The nonce is not sent: both sides
+// build it from the sender, the channel and a message counter (src/crypto.rs).
+
+const hex = bytes => Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+
+function nonce(sender, chan, n) {
+  const iv = new Uint8Array(12);
+  iv[0] = sender;
+  iv[1] = chan;
+  new DataView(iv.buffer).setBigUint64(4, BigInt(n));
+  return iv;
+}
+
+// Encrypts and sends one message; resolves once it is handed to the channel.
+// encrypt() is async, so each channel's messages go through a promise chain
+// and leave in counter order. Don't change `data` afterwards: it is read when
+// its turn comes.
+function seal(conn, chan, data) {
+  const n = conn.sent[chan]++;
+  const sent = conn.sendQ[chan].then(async () => {
+    const msg = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce(FROM_BROWSER, chan, n) }, conn.key, data);
+    if (c !== conn) throw new Error('disconnected');
+    conn.channels[chan].send(msg);
+  });
+  conn.sendQ[chan] = sent.catch(() => {});
+  return sent;
+}
+
+// A message handler for channel `chan`: decrypts in arrival order and passes
+// the plaintext to `handle`, waiting for it before the next message. A message
+// that fails to decrypt ends the connection.
+function opener(conn, chan, handle) {
+  return e => {
+    const n = conn.got[chan]++;
+    conn.recvQ[chan] = conn.recvQ[chan].then(async () => {
+      if (c !== conn) return;
+      let plain;
+      try {
+        plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce(FROM_PEER, chan, n) }, conn.key, e.data);
+      } catch {
+        throw new Error(`a message on ${CHANNEL_NAMES[chan]} failed to decrypt: wrong key, or altered, lost or out of order`);
+      }
+      if (c === conn) await handle(new Uint8Array(plain));
+    }).catch(err => {
+      if (c !== conn) return;
+      log('err', err.message);
+      disconnect();
+    });
+  };
+}
+
+function send(msg) {
+  const conn = c;
+  if (conn?.ctl.readyState !== 'open') return;
+  seal(conn, CTL, enc.encode(JSON.stringify(msg))).catch(e => { if (c === conn) log('err', `ctl: ${e.message}`); });
+}
+
+// ---- connection -------------------------------------------------------------
+
+async function connect() {
+  $('connect').disabled = true;
+  $('disconnect').disabled = false;
+  try {
+    // A fresh key for this connection; the signal path carries it to the peer.
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const pc = new RTCPeerConnection();
+    const conn = c = {
+      pc, key,
+      // All channels must exist before the offer, so one SDP round trip covers them.
+      ctl: pc.createDataChannel('ctl'),
+      bulk: pc.createDataChannel('bulk'),
+      file: pc.createDataChannel('file'),
+      sent: [0, 0, 0], got: [0, 0, 0],   // message counters per channel
+      sendQ: [0, 0, 0].map(() => Promise.resolve()),
+      recvQ: [0, 0, 0].map(() => Promise.resolve()),
+    };
+    conn.channels = [conn.ctl, conn.bulk, conn.file];
+    for (const ch of conn.channels) ch.binaryType = 'arraybuffer';
+    conn.bulk.bufferedAmountLowThreshold = conn.file.bufferedAmountLowThreshold = LOW;
+
+    pc.onconnectionstatechange = () => {
+      if (c !== conn) return;
+      $('state').textContent = pc.connectionState;
+      if (pc.connectionState === 'failed') { log('err', 'connection failed'); disconnect(); }
+    };
+    conn.ctl.onopen = () => {
+      log('sys', 'data channels open, encrypted with this connection\'s key');
+      setOpen(true);
+      refreshList();
+      pingTimer = setInterval(() => send({ t: 'ping', seq: ++pingSeq, ts: performance.now() }), 1000);
+    };
+    conn.ctl.onclose = () => { if (c === conn) { log('sys', 'peer closed the connection'); disconnect(); } };
+    conn.ctl.onmessage = opener(conn, CTL, plain => {
+      let m;
+      try { m = JSON.parse(dec.decode(plain)); } catch { return log('err', 'unreadable ctl message'); }
+      onCtl(m);
+    });
+    conn.bulk.onmessage = opener(conn, BULK, plain => onBulk(plain.length));
+    conn.file.onmessage = opener(conn, FILE, onFile);
+
+    await pc.setLocalDescription(await pc.createOffer());
+    // Non-trickle ICE: wait until all our candidates are in the offer, then
+    // signaling is a single request.
+    await gatheringComplete(pc, 3000);
+    if (c !== conn) return;
+    $('state').textContent = 'signaling';
+    const res = await fetch('/offer', { method: 'POST', headers: { 'x-dc-key': hex(raw) }, body: pc.localDescription.sdp });
+    if (!res.ok) throw new Error(`signal server: ${res.status} ${(await res.text()).trim()}`);
+    const answer = await res.text();
+    if (c !== conn) return;
+    await pc.setRemoteDescription({ type: 'answer', sdp: answer });
+  } catch (e) {
+    log('err', e.message);
+    disconnect();
+  }
+}
+
+function gatheringComplete(pc, ms) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise(resolve => {
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    const done = () => { clearTimeout(timer); pc.removeEventListener('icegatheringstatechange', check); resolve(); };
+    const timer = setTimeout(done, ms);
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+function disconnect() {
+  clearInterval(pingTimer);
+  const conn = c;
+  c = null;
+  if (conn) conn.pc.close();
+  outbox.length = 0;
+  sending?.wake();          // a waiting upload sees the connection is gone
+  fetching?.sink?.abort();
+  fetching = null;
+  for (const d of downloads.splice(0)) d.sink.abort();
+  shared = null;
+  statusText.clear();
+  statusCells.clear();
+  $('shared').replaceChildren();
+  $('listinfo').textContent = '';
+  down = null;
+  pingTimer = null; pingSeq = 0; peerPings = 0;
+  rtt = { min: Infinity, sum: 0, n: 0 };
+  setBusy(false);
+  $('connect').disabled = false;
+  $('disconnect').disabled = true;
+  $('state').textContent = 'idle';
+}
+
+// ---- ctl messages -------------------------------------------------------------
+
+function onCtl(m) {
+  switch (m.t) {
+    case 'text':
+      log('peer', `peer: ${m.text}`);
+      // Unattended runs echo, so the peer's log shows the text arrived.
+      if (params.has('auto')) send({ t: 'text', text: `echo: ${m.text}` });
+      break;
+    case 'ping':
+      send({ t: 'pong', seq: m.seq, ts: m.ts });
+      $('peerpings').textContent = `${++peerPings} answered`;
+      break;
+    case 'pong': {
+      const ms = performance.now() - m.ts;
+      rtt.min = Math.min(rtt.min, ms); rtt.sum += ms; rtt.n++;
+      $('rtt').textContent = `last ${ms.toFixed(2)} ms · min ${rtt.min.toFixed(2)} · avg ${(rtt.sum / rtt.n).toFixed(2)} · ${rtt.n} of ${pingSeq} answered`;
+      break;
+    }
+    case 'bw_done':
+      if (m.dir === 'up') {
+        log('bw', `upload: ${rate(m.bytes, m.ms)}, measured by the peer`);
+        log('bw', `upload: ${(performance.now() - upStart).toFixed(0)} ms from start until the peer's report`);
+        setBusy(false);
+      }
+      break;
+    // The peer's replies about the file we send it.
+    case 'file_accept': case 'file_ack': case 'file_done': case 'file_reject':
+      onUploadReply(m);
+      break;
+    case 'files':
+      showList(m);
+      break;
+    case 'file_gone':
+      onGone(m);
+      break;
+  }
+}
+
+function sendText() {
+  const text = $('text').value.trim();
+  if (!text) return;
+  send({ t: 'text', text });
+  log('me', `me: ${text}`);
+  $('text').value = '';
+}
+
+// ---- bandwidth ------------------------------------------------------------------
+
+function bufferedLow(ch) {
+  return new Promise((resolve, reject) => {
+    const done = ok => () => {
+      ch.removeEventListener('bufferedamountlow', low);
+      ch.removeEventListener('close', closed);
+      ok ? resolve() : reject(new Error('channel closed'));
+    };
+    const low = done(true), closed = done(false);
+    ch.addEventListener('bufferedamountlow', low);
+    ch.addEventListener('close', closed);
+  });
+}
+
+async function upload() {
+  const conn = c;
+  const bytes = +$('size').value * MiB, chunk = +$('chunk').value;
+  setBusy(true);
+  log('bw', `upload: sending ${bytes / MiB} MiB in ${chunk / 1024} KiB messages`);
+  send({ t: 'bw_start', dir: 'up', bytes, chunk });
+  const zeros = new Uint8Array(chunk);   // never changed, so seal() may read it late
+  upStart = performance.now();
+  try {
+    for (let sent = 0; sent < bytes;) {
+      if (conn.bulk.bufferedAmount > HIGH) await bufferedLow(conn.bulk);
+      const n = Math.min(chunk, bytes - sent);
+      await seal(conn, BULK, n === chunk ? zeros : zeros.subarray(0, n));
+      sent += n;
+      progress('progress', sent, bytes);
+    }
+  } catch (e) {
+    log('err', `upload: ${e.message}`);
+    setBusy(false);
+  }
+}
+
+function download() {
+  const bytes = +$('size').value * MiB, chunk = +$('chunk').value;
+  setBusy(true);
+  down = { bytes, got: 0, first: 0, last: 0 };
+  log('bw', `download: asking the peer for ${bytes / MiB} MiB in ${chunk / 1024} KiB messages`);
+  send({ t: 'bw_start', dir: 'down', bytes, chunk });
+}
+
+function onBulk(n) {
+  if (!down) return;
+  const now = performance.now();
+  if (down.got === 0) down.first = now;
+  down.last = now;
+  down.got += n;
+  progress('progress', down.got, down.bytes);
+  if (down.got >= down.bytes) {
+    const ms = down.last - down.first;
+    log('bw', `download: ${rate(down.got, ms)}, measured here`);
+    send({ t: 'bw_done', dir: 'down', bytes: down.got, ms });
+    down = null;
+    setBusy(false);
+  }
+}
+
+// ---- files to the peer ----------------------------------------------------------
+// One file at a time, streamed from disk in FILE_CHUNK pieces; the protocol is
+// drawn in src/proto.rs.
+
+const tagged = (kind, body) => {
+  const msg = new Uint8Array(1 + body.length);
+  msg[0] = kind;
+  msg.set(body, 1);
+  return msg;
+};
+
+function queueFiles() {
+  outbox.push(...$('files').files);
+  $('files').value = '';
+  return runOutbox();
+}
+
+async function runOutbox() {
+  if (outboxBusy) return;
+  outboxBusy = true;
+  while (outbox.length && c) {
+    const file = outbox.shift();
+    try {
+      await uploadFile(c, file);
+    } catch (e) {
+      log('err', `${file.name}: ${e.message}`);
+      $('upfile').textContent = `${file.name}: ${e.message}`;
+    }
+  }
+  outboxBusy = false;
+}
+
+async function uploadFile(conn, file) {
+  const s = sending = { acked: 0, replies: [], wake: () => {} };
+  try {
+    log('file', `offering ${file.name} (${size(file.size)}) to the peer`);
+    $('upfile').textContent = `${file.name}: waiting for the peer`;
+    const offer = enc.encode(JSON.stringify({ name: file.name, size: file.size }));
+    await seal(conn, FILE, tagged(FILE_START, offer));
+    try {
+      const first = await reply(conn, s);
+      if (first.t !== 'file_accept') throw new Error(refusal(first));
+      for (let off = 0; off < file.size;) {
+        if (s.replies.length) throw new Error(refusal(s.replies[0]));
+        if (off - s.acked >= FILE_WINDOW) { await changed(conn, s); continue; }
+        if (conn.file.bufferedAmount > HIGH) { await bufferedLow(conn.file); continue; }
+        const end = Math.min(off + FILE_CHUNK, file.size);
+        // Fails if the file changed on disk since it was picked.
+        const data = new Uint8Array(await file.slice(off, end).arrayBuffer());
+        if (data.length !== end - off) throw new Error('the file changed while sending');
+        await seal(conn, FILE, tagged(FILE_DATA, data));
+        off = end;
+        progress('upfile', off, file.size, `${file.name}: `);
+      }
+      const last = await reply(conn, s);
+      if (last.t !== 'file_done') throw new Error(refusal(last));
+      // The peer's count must match what we announced and sent.
+      if (last.bytes !== file.size) throw new Error(`the peer stored ${last.bytes} of ${file.size} bytes`);
+      $('upfile').textContent = `${file.name}: done`;
+      log('file', `sent ${file.name}: ${rate(last.bytes, last.ms)}, measured by the peer; saved there as ${last.name}`);
+    } catch (e) {
+      // Marks where this file's data ends; the peer keeps any partial file.
+      if (c === conn) seal(conn, FILE, Uint8Array.of(FILE_ABORT)).catch(() => {});
+      throw e;
+    }
+  } finally {
+    sending = null;
+  }
+}
+
+const refusal = m => m.t === 'file_reject' ? `the peer rejected it: ${m.why}` : `unexpected ${m.t}`;
+
+// The peer's next reply about the file being sent.
+async function reply(conn, s) {
+  while (!s.replies.length) await changed(conn, s);
+  return s.replies.shift();
+}
+
+// Resolves at the peer's next reply or ack; fails once disconnected.
+function changed(conn, s) {
+  return new Promise((resolve, reject) => {
+    s.wake = () => c === conn ? resolve() : reject(new Error('disconnected'));
+    if (c !== conn) s.wake();
+  });
+}
+
+function onUploadReply(m) {
+  if (!sending) return log('err', `${m.t} from the peer, but no file is being sent`);
+  if (m.t === 'file_ack') sending.acked = Math.max(sending.acked, m.bytes);
+  else sending.replies.push(m);
+  sending.wake();
+}
+
+// ---- files from the peer --------------------------------------------------------
+// The peer lists its shared folder; clicking a name downloads that file. One
+// download runs at a time, later clicks wait their turn. Where the data goes:
+// - Chrome and Edge ask where to save at the click and stream into that file.
+// - Without that dialog (Brave turns it off, Firefox has none) the file
+//   streams into the browser's own download through a service worker, sw.js.
+// - Without service workers either (Firefox private windows) the file is held
+//   in memory and saved at the end.
+
+const statusText = new Map();    // file name -> its status, kept across listings
+const statusCells = new Map();   // file name -> its status cell in the table
+
+function refreshList() { send({ t: 'file_list' }); }
+
+function showList(m) {
+  const valid = f => typeof f?.name === 'string' && Number.isSafeInteger(f.size) && f.size >= 0;
+  const files = shared = (Array.isArray(m.files) ? m.files : []).filter(valid);
+  statusCells.clear();
+  const cell = (cls, content) => {
+    const td = document.createElement('td');
+    td.className = cls;
+    td.append(content);
+    return td;
+  };
+  $('shared').replaceChildren(...files.map(f => {
+    const link = document.createElement('button');
+    link.className = 'link';
+    link.textContent = f.name;
+    link.onclick = () => getFile(f);
+    if (!hasSaveDialog && !canStream && f.size > MEMORY_LIMIT) {
+      link.disabled = true;
+      link.title = `This browser can't stream to disk here, so it would have to hold the file in memory (limit ${size(MEMORY_LIMIT)}).`;
+    }
+    const status = cell('status', statusText.get(f.name) ?? '');
+    statusCells.set(f.name, status);
+    const row = document.createElement('tr');
+    row.append(cell('', link), cell('size', size(f.size)), status);
+    return row;
+  }));
+  const n = files.length;
+  $('listinfo').textContent = n < m.total ? `${n} of ${m.total} files shown` : `${n} file${n === 1 ? '' : 's'}`;
+}
+
+function setStatus(name, text) {
+  statusText.set(name, text);
+  const td = statusCells.get(name);
+  if (td) td.textContent = text;
+}
+
+// A click on a listed file: start the download where it goes, then wait for
+// its turn. Unattended runs keep files in memory, to send them back.
+async function getFile(f) {
+  let sink = null;
+  try {
+    sink = params.has('auto') ? memorySink(f.name)
+      : hasSaveDialog ? await pickFile(f.name)
+      : canStream ? await streamSink(f.name, f.size)
+      : memorySink(f.name);
+  } catch (e) {
+    log('err', `${f.name}: ${e.message}`);
+  }
+  if (!sink) return;
+  if (!c) return sink.abort();
+  downloads.push({ name: f.name, size: f.size, sink });
+  setStatus(f.name, 'queued');
+  runDownloads();
+}
+
+// Sinks take the file's bytes: write(data) in order, then close() or abort().
+// close() resolves to a Blob for memory, else null.
+
+async function pickFile(name) {
+  try {
+    const handle = await showSaveFilePicker({ suggestedName: name });
+    const writable = await handle.createWritable();
+    return {
+      name: handle.name,
+      saved: `saved as ${handle.name}`,
+      write: data => writable.write(data),
+      close: async () => { await writable.close(); return null; },
+      abort: () => { writable.abort().catch(() => {}); },
+    };
+  } catch (e) {
+    if (e.name !== 'AbortError') log('err', `save dialog: ${e.message}`);   // AbortError: cancelled
+    return null;
+  }
+}
+
+// Streams into the browser's own download, through the service worker (see
+// sw.js). A chunk goes only when the worker asks for one ('more'), so a slow
+// disk holds back these writes, and through the acks the peer.
+async function streamSink(name, size) {
+  const worker = (await navigator.serviceWorker.ready).active;
+  const { port1, port2 } = new MessageChannel();
+  let ready, credits = 0, cancelled = false, wake = () => {};
+  const answered = new Promise(resolve => ready = resolve);
+  port1.onmessage = ({ data }) => {
+    if (data === 'ready') ready(true);
+    else if (data === 'more') credits++;
+    else if (data === 'cancel') cancelled = true;
+    wake();
+  };
+  const id = hex(crypto.getRandomValues(new Uint8Array(8)));
+  worker.postMessage({ t: 'download', id, name, size }, [port2]);
+  if (!await Promise.race([answered, sleep(5000).then(() => false)])) {
+    throw new Error('the service worker did not answer');
+  }
+  // The worker answers this frame's request with the stream; the browser
+  // saves it as a download and the page stays.
+  const frame = document.createElement('iframe');
+  frame.hidden = true;
+  frame.src = `/download/${id}/${encodeURIComponent(name)}`;
+  document.body.append(frame);
+  // An idle worker may be stopped, and the download with it. Messages to the
+  // worker (not those on the port) count as activity.
+  const keepAlive = setInterval(() => worker.postMessage({ t: 'ping' }), 10000);
+  let open = true;
+  const end = msg => {
+    if (!open) return;
+    open = false;
+    port1.postMessage(msg);
+    clearInterval(keepAlive);
+    setTimeout(() => frame.remove(), 60000);
+  };
+  return {
+    name,
+    saved: 'saved by the browser, see its downloads',
+    write: async data => {
+      while (!credits && !cancelled) await new Promise(resolve => wake = resolve);
+      if (cancelled) throw new Error('cancelled in the browser\'s downloads');
+      credits--;
+      port1.postMessage(data);
+    },
+    close: async () => { end('end'); return null; },
+    abort: () => end('abort'),
+  };
+}
+
+function memorySink(name) {
+  let parts = [];
+  return {
+    name,
+    write: data => { parts.push(data); },
+    close: async () => { const blob = new Blob(parts); parts = null; return blob; },
+    abort: () => { parts = null; },
+  };
+}
+
+// Asks for the next waiting file, unless one is on its way.
+function runDownloads() {
+  if (fetching || !downloads.length || c?.ctl.readyState !== 'open') return;
+  const d = fetching = { ...downloads.shift(), state: 'asked', got: 0, acked: 0, first: 0, last: 0, shown: 0 };
+  setStatus(d.name, 'asked for');
+  send({ t: 'file_get', name: d.name });
+}
+
+function nextDownload() {
+  fetching = null;
+  runDownloads();
+}
+
+// The peer answers a `file_get` with the file (on `file`) or with this (on `ctl`).
+function onGone(m) {
+  const d = fetching;
+  if (d?.state !== 'asked' || d.name !== m.name) return log('err', `file_gone for ${m.name}, which is not being asked for`);
+  d.sink.abort();
+  log('file', `${d.name}: the peer cannot send it: ${m.why}`);
+  setStatus(d.name, `not available: ${m.why}`);
+  refreshList();
+  nextDownload();
+}
+
+async function onFile(plain) {
+  const kind = plain[0], body = plain.subarray(1), d = fetching;
+  if (kind === FILE_START) return onFileStart(body);
+  if (kind === FILE_ABORT) {
+    if (d?.state === 'receiving') {
+      d.sink.abort();
+      log('file', `the peer stopped sending ${d.name}`);
+      setStatus(d.name, 'stopped by the peer');
+    }
+    if (d && d.state !== 'asked') nextDownload();
+    return;
+  }
+  if (kind !== FILE_DATA || d?.state !== 'receiving') return;
+  if (d.got + body.length > d.size) return failDownload(d, `more data than the announced ${d.size} bytes`);
+  try {
+    await d.sink.write(body);
+  } catch (e) {
+    return failDownload(d, `saving failed: ${e.message}`);
+  }
+  if (fetching !== d || d.state !== 'receiving') return;
+  const now = performance.now();
+  if (d.got === 0) d.first = now;
+  d.last = now;
+  d.got += body.length;
+  if (now - d.shown >= 100) {
+    d.shown = now;
+    setStatus(d.name, `${(100 * d.got / d.size).toFixed(0)} %`);
+  }
+  if (d.got - d.acked >= FILE_ACK_EVERY) {
+    d.acked = d.got;
+    send({ t: 'file_ack', bytes: d.got });
+  }
+  if (d.got === d.size) await finishDownload(d);
+}
+
+function onFileStart(body) {
+  const d = fetching;
+  if (d?.state !== 'asked') {
+    log('err', 'the peer sent a file that was not asked for');
+    return disconnect();
+  }
+  d.state = 'receiving';
+  let info = null;
+  try { info = JSON.parse(dec.decode(body)); } catch {}
+  if (info?.name !== d.name) return failDownload(d, 'the peer sent another file');
+  // The size must still be the listed one: no surprises, and it can't grow.
+  if (info.size !== d.size) {
+    refreshList();
+    const now = Number.isSafeInteger(info.size) ? `${size(info.size)} now, ` : '';
+    return failDownload(d, `changed on the peer: ${now}${size(d.size)} when listed`);
+  }
+  log('file', `receiving ${d.name} (${size(d.size)})`);
+  setStatus(d.name, '0 %');
+  if (d.size === 0) return finishDownload(d);
+}
+
+async function finishDownload(d) {
+  let blob;
+  try {
+    blob = await d.sink.close();
+  } catch (e) {
+    if (fetching === d) failDownload(d, `saving failed: ${e.message}`);
+    return;
+  }
+  if (fetching !== d) return;
+  const ms = d.got ? d.last - d.first : 0;
+  send({ t: 'file_done', name: d.sink.name, bytes: d.got, ms });
+  setStatus(d.name, 'done');
+  if (blob) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = d.name;
+    a.textContent = `Save ${d.name}`;
+    log('file', `received ${d.name}: ${rate(d.got, ms)}; held in memory until this page closes: `, a);
+    // Unattended runs send it back, so the peer can compare SHA-256s, and
+    // don't touch the Downloads folder.
+    if (params.has('auto')) outbox.push(new File([blob], `roundtrip-${d.name}`));
+    else a.click();
+  } else {
+    log('file', `received ${d.name}: ${rate(d.got, ms)}; ${d.sink.saved}`);
+  }
+  nextDownload();
+  if (params.has('auto')) runOutbox();
+}
+
+// Gives up on the download: tells the peer, and drops its data until the
+// peer's FILE_ABORT.
+function failDownload(d, why) {
+  log('err', `${d.name}: ${why}`);
+  setStatus(d.name, why);
+  d.sink.abort();
+  d.state = 'dropping';
+  send({ t: 'file_reject', why });
+}
+
+// ---- unattended run -------------------------------------------------------------
+// `?auto` connects, pings for a few seconds, runs upload and download, then
+// sends a file of random bytes (`&filemib=`, default 10, 0 to skip). Then it
+// downloads every file the peer lists (up to MEMORY_LIMIT each) into memory
+// and sends each back as `roundtrip-<name>`. `&mib=` and `&chunk=` set the
+// bandwidth test, `&close=<ms>` disconnects that long after the run. Text from
+// the peer is echoed back. Results land in the log here and in the peer's log,
+// so it also works in a headless browser.
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function waitFor(cond, ms = 120000) {
+  for (const end = performance.now() + ms; !cond();) {
+    if (performance.now() > end) throw new Error('auto: timed out');
+    await sleep(50);
+  }
+}
+
+async function autoUpload(mib) {
+  const data = new Uint8Array(mib * MiB);
+  for (let i = 0; i < data.length; i += 65536) crypto.getRandomValues(data.subarray(i, i + 65536));
+  const sha = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', data)));
+  send({ t: 'text', text: `auto: sending auto-upload.bin, ${mib} MiB, sha256 ${sha}` });
+  outbox.push(new File([data], 'auto-upload.bin'));
+  runOutbox();
+  await waitFor(() => !outboxBusy && !outbox.length);
+}
+
+async function autoDownloads() {
+  await waitFor(() => shared, 20000);
+  for (const f of shared) if (f.size <= MEMORY_LIMIT) getFile(f);
+  await waitFor(() => !fetching && !downloads.length && !outboxBusy && !outbox.length, 600000);
+}
+
+async function autorun() {
+  if (params.has('mib')) $('size').add(new Option(`${params.get('mib')} MiB`, params.get('mib'), true, true));
+  if (params.has('chunk')) $('chunk').add(new Option(`${params.get('chunk')} B messages`, params.get('chunk'), true, true));
+  try {
+    await connect();
+    await waitFor(() => c?.ctl.readyState === 'open', 20000);
+    await sleep(3000);
+    upload();
+    await waitFor(() => !busy);
+    download();
+    await waitFor(() => !busy);
+    const filemib = +(params.get('filemib') ?? 10);
+    if (filemib > 0) await autoUpload(filemib);
+    await autoDownloads();
+    send({ t: 'text', text: `auto run done, ${navigator.userAgent}` });
+    if (params.has('close')) {
+      await sleep(+params.get('close'));
+      log('sys', 'disconnected');
+      disconnect();
+    }
+  } catch (e) {
+    log('err', e.message);
+  }
+}
+
+$('connect').onclick = connect;
+$('disconnect').onclick = () => { log('sys', 'disconnected'); disconnect(); };
+$('send').onclick = sendText;
+$('text').onkeydown = e => { if (e.key === 'Enter') sendText(); };
+$('up').onclick = upload;
+$('down').onclick = download;
+$('sendfiles').onclick = queueFiles;
+$('refresh').onclick = refreshList;
+
+if (!crypto.subtle) {
+  // WebCrypto exists only in secure contexts.
+  log('err', 'This page needs WebCrypto, which browsers offer only over https:// or on localhost.');
+  $('connect').disabled = true;
+} else if (params.has('auto')) {
+  autorun();
+}
+
+// Downloads without a save dialog stream through this worker. Firefox private
+// windows refuse it; downloads are then held in memory.
+if (!hasSaveDialog && crypto.subtle && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js')
+    .then(() => navigator.serviceWorker.ready)
+    .then(() => { canStream = true; })
+    .catch(e => log('sys', `no service worker (${e.message}): downloads are held in memory`));
+}
+</script>
+</body>
+</html>
