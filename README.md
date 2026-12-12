@@ -6,6 +6,8 @@ Everything on the channels is encrypted with a per-connection key.
 
 Built on [str0m](https://github.com/algesten/str0m) (pure-Rust crypto backend), tokio and axum.
 
+<img src="docs/screenshot.png" width="600" alt="The page in Brave: connected, one file uploaded to the peer and one downloaded from its shared folder">
+
 ## How it works
 
 ```
